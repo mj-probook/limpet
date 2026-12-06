@@ -142,6 +142,111 @@ struct Layout: Codable {
     var windowCount: Int { apps.values.reduce(0) { $0 + $1.windows.count } }
 }
 
+/// Everything Limpet keeps on disk: the named configurations, and which one
+/// is in use for each display arrangement.
+///
+/// A configuration belongs to the display arrangement it was saved on, because
+/// window frames are global coordinates. One arrangement can have several
+/// configurations; exactly one of them is in use there at a time, and that is
+/// the one saved into and restored from.
+struct Library: Codable {
+    /// Configurations by name. Names are unique across all arrangements.
+    var configs: [String: Layout] = [:]
+    /// Display arrangement key → name of the configuration in use there.
+    var active: [String: String] = [:]
+
+    init() {}
+
+    /// Adopts a file written before configurations had names: one unnamed
+    /// layout per display arrangement.
+    init(legacy: [String: Layout]) {
+        for (_, layout) in legacy.sorted(by: { $0.key < $1.key }) {
+            let name = uniqueName(Library.defaultName(layout.displays))
+            configs[name] = layout
+            active[configKey(layout.displays)] = name
+        }
+    }
+
+    /// What a configuration is called until the user renames it.
+    static func defaultName(_ displays: [DisplayInfo]) -> String {
+        displays.isEmpty ? "No displays"
+            : displays.map { "\(Int($0.bounds.width)) × \(Int($0.bounds.height))" }.joined(separator: " + ")
+    }
+
+    func uniqueName(_ base: String) -> String {
+        var name = base, suffix = 2
+        while configs[name] != nil {
+            name = "\(base) \(suffix)"
+            suffix += 1
+        }
+        return name
+    }
+
+    /// Names of the configurations saved on this arrangement, in menu order.
+    func names(for displays: [DisplayInfo]) -> [String] {
+        let key = configKey(displays)
+        return configs.filter { configKey($0.value.displays) == key }.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// The configuration in use on this arrangement: the one last chosen, else
+    /// the one saved most recently. Nil when nothing was ever saved here.
+    func activeName(for displays: [DisplayInfo]) -> String? {
+        let candidates = names(for: displays)
+        if let chosen = active[configKey(displays)], candidates.contains(chosen) { return chosen }
+        return candidates.max { configs[$0]!.savedAt < configs[$1]!.savedAt }
+    }
+
+    /// Writes captured windows into the configuration in use on this
+    /// arrangement, starting one under a default name when there is none.
+    /// Apps that were not captured (not running, or no open windows) keep what
+    /// was saved for them before. Returns false when nothing differed.
+    mutating func record(_ captured: [String: SavedApp], displays: [DisplayInfo]) -> Bool {
+        let name = activeName(for: displays) ?? uniqueName(Library.defaultName(displays))
+        let existing = configs[name]
+        if let existing, captured.allSatisfy({ existing.apps[$0.key] == $0.value }) { return false }
+        var layout = existing ?? Layout(displays: displays, apps: [:], savedAt: Date())
+        layout.savedAt = Date()
+        layout.apps.merge(captured) { _, new in new }
+        configs[name] = layout
+        active[configKey(displays)] = name
+        return true
+    }
+
+    /// Adds a configuration for this arrangement and puts it in use there.
+    /// Returns false when the name is empty or already taken.
+    mutating func create(_ name: String, displays: [DisplayInfo], apps: [String: SavedApp]) -> Bool {
+        guard !name.isEmpty, configs[name] == nil else { return false }
+        configs[name] = Layout(displays: displays, apps: apps, savedAt: Date())
+        active[configKey(displays)] = name
+        return true
+    }
+
+    /// Puts a configuration in use on this arrangement. Returns false when it
+    /// does not exist or was saved on a different arrangement.
+    mutating func activate(_ name: String, displays: [DisplayInfo]) -> Bool {
+        guard names(for: displays).contains(name) else { return false }
+        active[configKey(displays)] = name
+        return true
+    }
+
+    /// Returns false when `old` does not exist or `new` is empty or taken.
+    mutating func rename(_ old: String, to new: String) -> Bool {
+        guard let layout = configs[old], !new.isEmpty, configs[new] == nil else { return false }
+        configs[old] = nil
+        configs[new] = layout
+        for (key, name) in active where name == old { active[key] = new }
+        return true
+    }
+
+    /// Returns false when there is no such configuration.
+    mutating func delete(_ name: String) -> Bool {
+        guard configs.removeValue(forKey: name) != nil else { return false }
+        active = active.filter { $0.value != name }
+        return true
+    }
+}
+
 struct Target {
     let pid: pid_t
     let bundleID: String
@@ -244,7 +349,8 @@ struct StoreResult {
 }
 
 struct RestoreResult {
-    var hadLayout = true
+    /// The configuration that was restored; nil when none exists for these displays.
+    var config: String?
     var moved = 0
     var inPlace = 0
     var failed = 0
@@ -257,44 +363,66 @@ final class Engine {
     let queue = DispatchQueue(label: "limpet.engine")
 
     private let lock = NSLock()
-    private let directory = FileManager.default.homeDirectoryForCurrentUser
+    /// `LIMPET_DIR` points Limpet at another folder, for trying things without
+    /// touching the real configurations.
+    private let directory = ProcessInfo.processInfo.environment["LIMPET_DIR"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Limpet")
     private var file: URL { directory.appendingPathComponent("layouts.json") }
+    private var loadedLegacy = false
 
     private init() {}
 
     /// Read from disk every time, so the menu-bar app and the command line
     /// never work from a stale copy of each other's saves.
-    private func load() -> [String: Layout] {
+    private func load() -> Library {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: file),
-              let decoded = try? decoder.decode([String: Layout].self, from: data)
-        else { return [:] }
-        return decoded
+        loadedLegacy = false
+        guard let data = try? Data(contentsOf: file) else { return Library() }
+        if let library = try? decoder.decode(Library.self, from: data) { return library }
+        guard let legacy = try? decoder.decode([String: Layout].self, from: data) else { return Library() }
+        loadedLegacy = true
+        return Library(legacy: legacy)
     }
 
-    func layout(for displays: [DisplayInfo]) -> Layout? {
+    func library() -> Library {
         lock.lock()
         defer { lock.unlock() }
-        return load()[configKey(displays)]
+        return load()
     }
 
-    private func persist(_ layouts: [String: Layout], backup: Bool) {
+    private func persist(_ library: Library, backup: Bool) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        func keepCopy(as name: String) {
+            let copy = directory.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: copy)
+            try? FileManager.default.copyItem(at: file, to: copy)
+        }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            if backup, FileManager.default.fileExists(atPath: file.path) {
-                let previous = directory.appendingPathComponent("layouts.previous.json")
-                try? FileManager.default.removeItem(at: previous)
-                try? FileManager.default.copyItem(at: file, to: previous)
-            }
-            try encoder.encode(layouts).write(to: file, options: .atomic)
+            // The first write replaces the pre-names file format; keep that file.
+            if loadedLegacy { keepCopy(as: "layouts.unnamed.json") }
+            if backup, FileManager.default.fileExists(atPath: file.path) { keepCopy(as: "layouts.previous.json") }
+            try encoder.encode(library).write(to: file, options: .atomic)
         } catch {
             Log.write("Could not write layouts: \(error.localizedDescription)")
         }
+    }
+
+    /// The one way to change what is saved: loads the library, applies
+    /// `change`, and writes the result when `change` returns true. Returns
+    /// what `change` returned.
+    @discardableResult
+    func update(backup: Bool = false, _ change: (inout Library) -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var library = load()
+        guard change(&library) else { return false }
+        persist(library, backup: backup)
+        return true
     }
 
     /// Reads the current windows of the given apps. Slow (one Accessibility
@@ -309,42 +437,25 @@ final class Engine {
         return captured
     }
 
-    /// Writes captured windows into the layout for this display set. Apps that
-    /// were not captured (not running, or no open windows) keep what was saved
-    /// for them before. Returns false when nothing differed from what is saved.
-    @discardableResult
-    func commit(displays: [DisplayInfo], captured: [String: SavedApp], backup: Bool) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        var layouts = load()
-        let existing = layouts[configKey(displays)]
-        if let existing, captured.allSatisfy({ existing.apps[$0.key] == $0.value }) { return false }
-        var layout = existing ?? Layout(displays: displays, apps: [:], savedAt: Date())
-        layout.displays = displays
-        layout.savedAt = Date()
-        layout.apps.merge(captured) { _, new in new }
-        layouts[configKey(displays)] = layout
-        persist(layouts, backup: backup)
-        return true
-    }
-
-    /// A manual save: capture and commit in one step.
+    /// A manual save into the configuration in use: capture and record in one step.
     func store(displays: [DisplayInfo], targets: [Target]) -> StoreResult {
         let captured = capture(targets: targets)
         let result = StoreResult(apps: captured.count,
                                  windows: captured.values.reduce(0) { $0 + $1.windows.count })
-        commit(displays: displays, captured: captured, backup: true)
-        Log.write("Saved \(result.windows) windows in \(result.apps) apps for \(describe(displays))")
+        update(backup: true) { $0.record(captured, displays: displays) }
+        let name = library().activeName(for: displays) ?? "?"
+        Log.write("Saved \(result.windows) windows in \(result.apps) apps to “\(name)” for \(describe(displays))")
         return result
     }
 
     func restore(displays: [DisplayInfo], targets: [Target], dryRun: Bool = false) -> RestoreResult {
         var result = RestoreResult()
-        guard let layout = layout(for: displays) else {
-            result.hadLayout = false
-            Log.write("No layout saved for \(describe(displays)); nothing to restore")
+        let library = library()
+        guard let name = library.activeName(for: displays), let layout = library.configs[name] else {
+            Log.write("No configuration saved for \(describe(displays)); nothing to restore")
             return result
         }
+        result.config = name
         for target in targets {
             guard let saved = layout.apps[target.bundleID] else { continue }
             let live = liveWindows(pid: target.pid)
@@ -368,7 +479,7 @@ final class Engine {
                 if positioned { result.moved += 1 } else { result.failed += 1 }
             }
         }
-        Log.write("\(dryRun ? "Dry run" : "Restore") for \(describe(displays)): "
+        Log.write("\(dryRun ? "Dry run" : "Restore") of “\(name)” for \(describe(displays)): "
             + "\(result.moved) moved, \(result.inPlace) already in place, \(result.failed) failed")
         return result
     }
@@ -450,18 +561,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
         }
-        func action(_ title: String, _ selector: Selector, checked: Bool? = nil) {
+        func action(_ title: String, _ selector: Selector, checked: Bool? = nil,
+                    config: String? = nil, in menu: NSMenu = menu) {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             item.target = self
+            item.representedObject = config
             if let checked { item.state = checked ? .on : .off }
             menu.addItem(item)
         }
 
-        info(describe(displays))
-        if let layout = Engine.shared.layout(for: displays) {
+        let library = Engine.shared.library()
+        let current = library.activeName(for: displays)
+        func saved(_ layout: Layout) -> String {
             let when = RelativeDateTimeFormatter().localizedString(for: layout.savedAt, relativeTo: Date())
-            info("\(layout.windowCount) windows saved \(when)")
+            return "\(layout.windowCount) windows saved \(when)"
+        }
+
+        if let current, let layout = library.configs[current] {
+            info(current)
+            info(describe(displays))
+            info(saved(layout))
         } else {
+            info(describe(displays))
             info("Nothing saved for these displays yet")
         }
         if !lastMessage.isEmpty { info(lastMessage) }
@@ -469,6 +590,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         action("Save Window Positions", #selector(saveAll))
         action("Restore Window Positions", #selector(restoreAll))
+        menu.addItem(.separator())
+
+        // The configurations saved on the displays connected now: choose one
+        // to switch to it.
+        for name in library.names(for: displays) {
+            action(name, #selector(chooseConfig(_:)), checked: name == current, config: name)
+        }
+        action("New Configuration…", #selector(newConfig))
+        if let current {
+            action("Rename “\(current)”…", #selector(renameConfig(_:)), config: current)
+            action("Delete “\(current)”…", #selector(deleteConfig(_:)), config: current)
+        }
+        // Configurations saved on other displays can be renamed and deleted
+        // from here, but only used once those displays are connected.
+        let elsewhere = library.configs.keys.filter { !library.names(for: displays).contains($0) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if !elsewhere.isEmpty {
+            let others = NSMenuItem(title: "Other Display Setups", action: nil, keyEquivalent: "")
+            others.submenu = NSMenu()
+            for name in elsewhere {
+                let layout = library.configs[name]!
+                let entry = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+                entry.submenu = NSMenu()
+                action("Rename…", #selector(renameConfig(_:)), config: name, in: entry.submenu!)
+                action("Delete…", #selector(deleteConfig(_:)), config: name, in: entry.submenu!)
+                entry.submenu!.insertItem(.separator(), at: 0)
+                for (index, line) in [describe(layout.displays), saved(layout)].enumerated() {
+                    let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                    entry.submenu!.insertItem(item, at: index)
+                }
+                others.submenu!.addItem(entry)
+            }
+            menu.addItem(others)
+        }
         menu.addItem(.separator())
 
         action("Save Automatically", #selector(toggleAutoSave), checked: defaults.bool(forKey: "AutoSave"))
@@ -528,6 +684,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Asks for a configuration name. Nil when cancelled or left blank.
+    private func askName(_ title: String, _ text: String, initial: String = "", button: String) -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = initial
+        field.placeholderString = "home ultrawide"
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    /// Records the windows as they are now into the configuration in use, as
+    /// the last step before leaving it. Skipped whenever auto-save would be.
+    /// Call on the engine queue with what `recordable` returned on the main thread.
+    private func saveOutgoing(_ targets: [Target]?, displays: [DisplayInfo]) {
+        guard let targets else { return }
+        let captured = Engine.shared.capture(targets: targets)
+        Engine.shared.update { $0.record(captured, displays: displays) }
+    }
+
+    /// Switch to another configuration saved on these displays: the one being
+    /// left keeps the windows as they are now, then the chosen one is restored.
+    @objc private func chooseConfig(_ sender: NSMenuItem) {
+        guard requireAccessibility(), let name = sender.representedObject as? String else { return }
+        let displays = currentDisplays(), outgoing = recordable(displays), targets = runningTargets()
+        hold(60)
+        Engine.shared.queue.async {
+            if Engine.shared.library().activeName(for: displays) != name {
+                self.saveOutgoing(outgoing, displays: displays)
+            }
+            guard Engine.shared.update({ $0.activate(name, displays: displays) }) else { return }
+            Log.write("Switched to “\(name)”")
+            DispatchQueue.main.async {
+                self.restore(reason: "switched to “\(name)”", targets: targets, reportMissing: true)
+            }
+        }
+    }
+
+    /// A new configuration starts as the windows are now and becomes the one
+    /// in use on these displays.
+    @objc private func newConfig() {
+        guard requireAccessibility(),
+              let name = askName("New configuration",
+                                 "Saves where your windows are now under this name, for the displays connected now.",
+                                 button: "Save")
+        else { return }
+        let displays = currentDisplays(), outgoing = recordable(displays), targets = runningTargets()
+        hold(5)
+        Engine.shared.queue.async {
+            self.saveOutgoing(outgoing, displays: displays)
+            let captured = Engine.shared.capture(targets: targets)
+            let created = Engine.shared.update(backup: true) { $0.create(name, displays: displays, apps: captured) }
+            DispatchQueue.main.async {
+                if created {
+                    Log.write("Created “\(name)” for \(describe(displays))")
+                    self.flash("Created “\(name)”")
+                } else {
+                    self.alert("“\(name)” already exists", "Choose a name no other configuration has.")
+                }
+            }
+        }
+    }
+
+    @objc private func renameConfig(_ sender: NSMenuItem) {
+        guard let old = sender.representedObject as? String,
+              let new = askName("Rename “\(old)”", "", initial: old, button: "Rename"), new != old
+        else { return }
+        if Engine.shared.update({ $0.rename(old, to: new) }) {
+            Log.write("Renamed “\(old)” to “\(new)”")
+        } else {
+            alert("“\(new)” already exists", "Choose a name no other configuration has.")
+        }
+    }
+
+    @objc private func deleteConfig(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let confirm = NSAlert()
+        confirm.messageText = "Delete “\(name)”?"
+        confirm.informativeText = "Its saved window positions are removed."
+        confirm.addButton(withTitle: "Delete")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        // Keep auto-save from re-creating it out of a capture already under way.
+        hold(1)
+        if Engine.shared.update(backup: true, { $0.delete(name) }) { Log.write("Deleted “\(name)”") }
+    }
+
     @objc private func restoreAll() {
         guard requireAccessibility() else { return }
         restore(reason: "menu", targets: runningTargets(), reportMissing: true)
@@ -543,7 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Unless the Mac started going to sleep meanwhile, let auto-save
                 // resume once the moved windows have had a moment to settle.
                 if self.holdUntil != .distantFuture { self.holdUntil = Date().addingTimeInterval(5) }
-                if !result.hadLayout {
+                if result.config == nil {
                     if reportMissing {
                         self.alert("Nothing saved for these displays",
                                    "Arrange your windows, then choose Save Window Positions.")
@@ -552,7 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.alert("Some windows could not be moved",
                                "\(result.failed) window\(result.failed == 1 ? "" : "s") refused to move.")
                 } else if result.moved > 0 {
-                    self.flash("Moved \(result.moved) window\(result.moved == 1 ? "" : "s") back")
+                    self.flash("Moved \(result.moved) window\(result.moved == 1 ? "" : "s") back to “\(result.config ?? "")”")
                 } else if reportMissing {
                     self.flash("Everything is already in place")
                 }
@@ -597,12 +848,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// set. The last save before a display change is the layout that gets
     /// restored afterwards, so nothing here may run mid-change.
     private func autoSave() {
-        guard defaults.bool(forKey: "AutoSave"), AXIsProcessTrusted(), Date() >= holdUntil else { return }
         let displays = currentDisplays()
-        guard configKey(displays) == settledKey else { return }
-        let now = Date()
-        launchHolds = launchHolds.filter { $0.value > now }
-        let targets = runningTargets().filter { launchHolds[$0.bundleID] == nil }
+        guard let targets = recordable(displays) else { return }
         let started = generation
         Engine.shared.queue.async {
             let captured = Engine.shared.capture(targets: targets)
@@ -615,10 +862,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let held = self.launchHolds
                 let safe = captured.filter { held[$0.key] == nil }
                 Engine.shared.queue.async {
-                    Engine.shared.commit(displays: displays, captured: safe, backup: false)
+                    Engine.shared.update { $0.record(safe, displays: displays) }
                 }
             }
         }
+    }
+
+    /// The apps whose windows may be recorded right now, or nil when nothing
+    /// may be: auto-save is off, or the windows are where macOS put them.
+    private func recordable(_ displays: [DisplayInfo]) -> [Target]? {
+        guard defaults.bool(forKey: "AutoSave"), AXIsProcessTrusted(), Date() >= holdUntil,
+              configKey(displays) == settledKey
+        else { return nil }
+        let now = Date()
+        launchHolds = launchHolds.filter { $0.value > now }
+        return runningTargets().filter { launchHolds[$0.bundleID] == nil }
     }
 
     // MARK: Triggers
@@ -689,43 +947,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // MARK: - Entry point
 
-/// `Limpet --status | --store | --restore [--dry-run] [--only <bundle id>]` runs once and exits,
-/// for checking things from a terminal. No arguments starts the menu-bar app.
+/// Runs once and exits, for scripts and for checking things from a terminal:
+///
+///     Limpet --status
+///     Limpet --configs
+///     Limpet --store   [--config <name>] [--only <bundle id>]
+///     Limpet --restore [--config <name>] [--only <bundle id>] [--dry-run]
+///     Limpet --rename <old name> <new name>
+///     Limpet --delete <name>
+///
+/// `--config` switches these displays to that configuration first; with
+/// `--store` it is created when it does not exist yet. No arguments starts the
+/// menu-bar app.
 func runCommandLine(_ arguments: [String]) -> Never {
     Log.echo = true
+    func values(after flag: String, count: Int = 1) -> [String]? {
+        guard let index = arguments.firstIndex(of: flag), index + count < arguments.count else { return nil }
+        return Array(arguments[(index + 1)...(index + count)])
+    }
+    func fail(_ message: String) -> Never {
+        print(message)
+        exit(1)
+    }
+    let engine = Engine.shared
     let displays = currentDisplays()
     let trusted = AXIsProcessTrusted()
+
+    if arguments.contains("--rename") {
+        guard let names = values(after: "--rename", count: 2) else { fail("Usage: --rename <old name> <new name>") }
+        guard engine.update({ $0.rename(names[0], to: names[1]) }) else {
+            fail("Could not rename: “\(names[0])” does not exist, or “\(names[1])” already does.")
+        }
+        Log.write("Renamed “\(names[0])” to “\(names[1])”")
+    }
+    if arguments.contains("--delete") {
+        guard let name = values(after: "--delete")?[0] else { fail("Usage: --delete <name>") }
+        guard engine.update(backup: true, { $0.delete(name) }) else { fail("No configuration named “\(name)”.") }
+        Log.write("Deleted “\(name)”")
+    }
+    let saving = arguments.contains("--store"), restoring = arguments.contains("--restore")
+    if arguments.contains("--config") {
+        guard saving || restoring, let name = values(after: "--config")?[0] else {
+            fail("Usage: --store|--restore --config <name>")
+        }
+        let switched = engine.update { $0.activate(name, displays: displays) }
+            || (saving && engine.update { $0.create(name, displays: displays, apps: [:]) })
+        guard switched else { fail("“\(name)” is not a configuration for these displays.") }
+    }
+
     print("Accessibility: \(trusted ? "granted" : "NOT granted")")
     print("Displays: \(describe(displays))")
-    if let layout = Engine.shared.layout(for: displays) {
-        print("Saved layout: \(layout.windowCount) windows in \(layout.apps.count) apps, saved \(layout.savedAt)")
+    let library = engine.library()
+    if let name = library.activeName(for: displays), let layout = library.configs[name] {
+        print("Configuration: “\(name)”, \(layout.windowCount) windows in \(layout.apps.count) apps, saved \(layout.savedAt)")
     } else {
-        print("Saved layout: none for these displays")
+        print("Configuration: none for these displays")
     }
-    if arguments.contains("--store") || arguments.contains("--restore") {
-        guard trusted else {
-            print("Cannot read or move windows without Accessibility access.")
-            exit(1)
+    if arguments.contains("--configs") {
+        let here = library.names(for: displays), current = library.activeName(for: displays)
+        for name in library.configs.keys.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+            let layout = library.configs[name]!
+            let mark = name == current ? "in use" : here.contains(name) ? "these displays" : "other displays"
+            print("  “\(name)”: \(mark), \(describe(layout.displays)), \(layout.windowCount) windows, saved \(layout.savedAt)")
         }
-        var only: String?
-        if let flag = arguments.firstIndex(of: "--only"), flag + 1 < arguments.count {
-            only = arguments[flag + 1]
-        }
-        let targets = runningTargets(only: only)
+    }
+    if saving || restoring {
+        guard trusted else { fail("Cannot read or move windows without Accessibility access.") }
+        let targets = runningTargets(only: values(after: "--only")?[0])
         if targets.isEmpty { print("No matching running apps.") }
-        if arguments.contains("--store") {
-            _ = Engine.shared.store(displays: displays, targets: targets)
-        }
-        if arguments.contains("--restore") {
-            _ = Engine.shared.restore(displays: displays, targets: targets,
-                                      dryRun: arguments.contains("--dry-run"))
+        if saving { _ = engine.store(displays: displays, targets: targets) }
+        if restoring {
+            _ = engine.restore(displays: displays, targets: targets, dryRun: arguments.contains("--dry-run"))
         }
     }
     exit(0)
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-if arguments.contains(where: { ["--status", "--store", "--restore"].contains($0) }) {
+let commands = ["--status", "--configs", "--store", "--restore", "--rename", "--delete"]
+if arguments.contains(where: commands.contains) {
     runCommandLine(arguments)
 }
 
