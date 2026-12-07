@@ -16,9 +16,12 @@ The name comes from the limpet, a sea snail that wanders off to feed and then re
 
 Limpet remembers a separate layout for every arrangement of displays (laptop only, laptop plus one monitor, three monitors, and so on) and restores the right one automatically.
 
+This fork adds **named configurations**: call each setup what you call it ("probook office", "home ultrawide"), and keep more than one layout for the same displays ("home ultrawide", "home ultrawide meeting").
+
 ## Features
 
 - Saves window positions and sizes automatically, separately for every display arrangement. There is nothing to set up.
+- Name each saved layout, and keep several named configurations for the same displays.
 - Restore automatically when displays are connected, disconnected or rearranged.
 - Restore an app's windows when that app launches.
 - Restore after wake from sleep when the displays changed while asleep.
@@ -31,7 +34,7 @@ Limpet remembers a separate layout for every arrangement of displays (laptop onl
 Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
-git clone https://github.com/foresthu2006/limpet.git
+git clone https://github.com/mj-probook/limpet.git
 cd limpet
 ./build.sh
 cp -R build/Limpet.app /Applications/
@@ -57,6 +60,17 @@ The menu-bar icon also has:
 - **Save Automatically**, to switch the recording off and keep only the layouts you save by hand.
 - **Open at Login**, to keep Limpet running after a restart.
 
+### Named configurations
+
+A configuration is a saved layout with a name. It belongs to the display arrangement it was saved on, and each arrangement has one configuration in use: the one Limpet saves into and restores from. Its name is the first line of the menu.
+
+- The first time Limpet sees a display arrangement it starts a configuration named after the display sizes, for example "5120 × 2160". Choose **Rename “…”…** to call it "home ultrawide".
+- **New Configuration…** saves where your windows are now under a new name, for the displays connected now, and puts it in use.
+- The menu lists every configuration saved on the displays connected now, with a tick beside the one in use. Choose another to switch: the one you leave keeps your windows as they are, and the one you chose is restored.
+- When the displays change, Limpet restores the configuration that was last in use on the new arrangement.
+- **Delete “…”…** removes the configuration in use. If it was the only one for these displays and Save Automatically is on, Limpet starts a fresh one from where your windows are.
+- **Other Display Setups** lists configurations saved on displays that are not connected now. They can be renamed and deleted from there, and used once their displays are back.
+
 ## How it works
 
 - A display arrangement is identified by each display's vendor, model, serial number and bounds.
@@ -69,8 +83,9 @@ Files Limpet writes:
 
 | File | Purpose |
 | --- | --- |
-| `~/Library/Application Support/Limpet/layouts.json` | Saved layouts |
-| `~/Library/Application Support/Limpet/layouts.previous.json` | The layouts file before the last manual save |
+| `~/Library/Application Support/Limpet/layouts.json` | The named configurations, and which one is in use for each display arrangement |
+| `~/Library/Application Support/Limpet/layouts.previous.json` | The layouts file before the last manual save, new configuration or delete |
+| `~/Library/Application Support/Limpet/layouts.unnamed.json` | The layouts file from before configurations had names, kept once when Limpet first converts it |
 | `~/Library/Logs/Limpet.log` | What was saved and restored, and when |
 
 ## Command line
@@ -85,6 +100,18 @@ The same binary runs one-off commands, which is handy for scripts and for checki
 ```
 
 Add `--only <bundle id>` to save or restore a single app, for example `--store --only com.apple.Safari`.
+
+Named configurations from the command line:
+
+```sh
+Limpet --configs                                  # list every configuration
+Limpet --store --config "home ultrawide meeting"  # save into it, creating it if new
+Limpet --restore --config "home ultrawide"        # switch to it and restore
+Limpet --rename "5120 × 2160" "home ultrawide"
+Limpet --delete "home ultrawide meeting"
+```
+
+`--config` only accepts a configuration saved on the displays connected now. Set `LIMPET_DIR` to a folder to keep the layouts file somewhere else, which is useful for trying commands without touching your real configurations.
 
 These use the Accessibility permission of the terminal you run them from.
 
