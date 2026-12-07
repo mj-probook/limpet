@@ -169,8 +169,7 @@ struct Library: Codable {
 
     /// What a configuration is called until the user renames it.
     static func defaultName(_ displays: [DisplayInfo]) -> String {
-        displays.isEmpty ? "No displays"
-            : displays.map { "\(Int($0.bounds.width)) × \(Int($0.bounds.height))" }.joined(separator: " + ")
+        displays.map { "\(Int($0.bounds.width)) × \(Int($0.bounds.height))" }.joined(separator: " + ")
     }
 
     func uniqueName(_ base: String) -> String {
@@ -200,8 +199,10 @@ struct Library: Codable {
     /// Writes captured windows into the configuration in use on this
     /// arrangement, starting one under a default name when there is none.
     /// Apps that were not captured (not running, or no open windows) keep what
-    /// was saved for them before. Returns false when nothing differed.
+    /// was saved for them before. Returns false when nothing differed, and
+    /// when no display is on: there are no window positions to keep then.
     mutating func record(_ captured: [String: SavedApp], displays: [DisplayInfo]) -> Bool {
+        guard !displays.isEmpty else { return false }
         let name = activeName(for: displays) ?? uniqueName(Library.defaultName(displays))
         let existing = configs[name]
         if let existing, captured.allSatisfy({ existing.apps[$0.key] == $0.value }) { return false }
@@ -214,9 +215,9 @@ struct Library: Codable {
     }
 
     /// Adds a configuration for this arrangement and puts it in use there.
-    /// Returns false when the name is empty or already taken.
+    /// Returns false when the name is empty or already taken, or no display is on.
     mutating func create(_ name: String, displays: [DisplayInfo], apps: [String: SavedApp]) -> Bool {
-        guard !name.isEmpty, configs[name] == nil else { return false }
+        guard !name.isEmpty, configs[name] == nil, !displays.isEmpty else { return false }
         configs[name] = Layout(displays: displays, apps: apps, savedAt: Date())
         active[configKey(displays)] = name
         return true
@@ -747,6 +748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if created {
                     Log.write("Created “\(name)” for \(describe(displays))")
                     self.flash("Created “\(name)”")
+                } else if displays.isEmpty {
+                    self.alert("No display is on", "Limpet saves window positions for the displays that are on.")
                 } else {
                     self.alert("“\(name)” already exists", "Choose a name no other configuration has.")
                 }
